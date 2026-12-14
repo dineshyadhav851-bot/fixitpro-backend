@@ -8,10 +8,7 @@ import org.springframework.mail.SimpleMailMessage;
 import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.web.bind.annotation.*;
 
-import java.util.Map;
-import java.util.Optional;
-import java.util.Random;
-import java.util.Set;
+import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
 @RestController
@@ -30,14 +27,17 @@ public class AuthController {
 
     private final Map<String, String> otpStore = new ConcurrentHashMap<>();
 
-    // Official Company-Issued Verification IDs for Approved Servicers
-    private static final Set<String> VALID_COMPANY_IDS = Set.of(
-            "FIX-EMP-101",
-            "FIX-EMP-102",
-            "FIX-EMP-103",
-            "FIX-PRO-2026",
-            "FIX-TECH-99"
-    );
+    private static final Map<String, String> ISSUED_COMPANY_IDS = new ConcurrentHashMap<>(Map.of(
+            "FIX-EMP-101", "Karthik (AC Repair)",
+            "FIX-EMP-102", "Vignesh (Electrician)",
+            "FIX-EMP-103", "Suresh (Plumber)",
+            "FIX-PRO-2026", "General Technician Slot",
+            "FIX-TECH-99", "Senior Technician Slot"
+    ));
+
+    private static final Set<String> BLOCKED_EMAILS = ConcurrentHashMap.newKeySet();
+    private static final Map<String, String> SERVICER_APPROVALS = new ConcurrentHashMap<>();
+    private static final Map<String, List<String>> WORKER_WARNINGS = new ConcurrentHashMap<>();
 
     @PostMapping("/check-email")
     public Map<String, Object> checkEmail(@RequestBody Map<String, String> req) {
@@ -59,12 +59,12 @@ public class AuthController {
             return Map.of("valid", false, "message", "Company Verification ID is required!");
         }
         String cleanId = companyId.trim().toUpperCase();
-        boolean valid = VALID_COMPANY_IDS.contains(cleanId);
+        boolean valid = ISSUED_COMPANY_IDS.containsKey(cleanId);
         return Map.of(
                 "valid", valid,
                 "message", valid
-                        ? "✅ Company ID Verified! Official FixItPro Technician."
-                        : "❌ Invalid Company ID! Only FixItPro company-approved technicians can register."
+                        ? "✅ Company ID Verified (" + ISSUED_COMPANY_IDS.get(cleanId) + ")!"
+                        : "❌ Invalid Company ID! Request an official ID from FixItPro Admin."
         );
     }
 
@@ -81,26 +81,31 @@ public class AuthController {
         if (email == null || email.trim().isEmpty() || password == null || password.isEmpty()) {
             return Map.of("success", false, "message", "Email and Password are required");
         }
-        if (userRepository.existsByEmailIgnoreCase(email.trim())) {
+        String cleanEmail = email.trim().toLowerCase();
+
+        if (BLOCKED_EMAILS.contains(cleanEmail)) {
+            return Map.of("success", false, "message", "🚫 This account has been blocked by Admin.");
+        }
+        if (userRepository.existsByEmailIgnoreCase(cleanEmail)) {
             return Map.of("success", false, "message", "Account already exists! Please Sign In.");
         }
 
-        // Strict Company Verification Check for Servicers
         if ("SERVICER".equals(role)) {
             String companyId = req.get("companyId") != null ? req.get("companyId").toString().trim().toUpperCase() : "";
             String companyDocName = req.get("companyDocName") != null ? req.get("companyDocName").toString().trim() : "";
 
-            if (!VALID_COMPANY_IDS.contains(companyId)) {
-                return Map.of("success", false, "message", "❌ Invalid Company Verification ID! Contact FixItPro HR for official ID.");
+            if (!ISSUED_COMPANY_IDS.containsKey(companyId)) {
+                return Map.of("success", false, "message", "❌ Invalid Company Verification ID! Contact FixItPro Admin.");
             }
             if (companyDocName.isEmpty()) {
                 return Map.of("success", false, "message", "❌ Official Company Certificate file is required!");
             }
+            SERVICER_APPROVALS.put(cleanEmail, "APPROVED");
         }
 
         UserEntity user = new UserEntity();
         user.setName(name);
-        user.setEmail(email.trim().toLowerCase());
+        user.setEmail(cleanEmail);
         user.setPhone(phone);
         user.setPassword(password);
         user.setRole(role);
@@ -113,7 +118,8 @@ public class AuthController {
                         "id", saved.getId(),
                         "name", saved.getName(),
                         "email", saved.getEmail(),
-                        "phone", saved.getPhone() == null ? "" : saved.getPhone()
+                        "phone", saved.getPhone() == null ? "" : saved.getPhone(),
+                        "role", saved.getRole() == null ? role : saved.getRole()
                 )
         );
     }
@@ -127,7 +133,27 @@ public class AuthController {
             return Map.of("success", false, "message", "Email and Password required");
         }
 
-        Optional<UserEntity> userOpt = userRepository.findByEmailIgnoreCase(email.trim());
+        String cleanEmail = email.trim().toLowerCase();
+
+        if ("admin@fixitpro.com".equals(cleanEmail) && "admin123".equals(password)) {
+            return Map.of(
+                    "success", true,
+                    "message", "Admin Login successful!",
+                    "user", Map.of(
+                            "id", 0,
+                            "name", "FixItPro Master Admin",
+                            "email", "admin@fixitpro.com",
+                            "phone", "9876543210",
+                            "role", "ADMIN"
+                    )
+            );
+        }
+
+        if (BLOCKED_EMAILS.contains(cleanEmail)) {
+            return Map.of("success", false, "message", "🚫 Your account is suspended by Admin. Contact support.");
+        }
+
+        Optional<UserEntity> userOpt = userRepository.findByEmailIgnoreCase(cleanEmail);
         if (userOpt.isEmpty()) {
             return Map.of("success", false, "accountNotFound", true, "message", "Account not found. Please Create Account!");
         }
@@ -137,6 +163,11 @@ public class AuthController {
             return Map.of("success", false, "message", "Wrong password! Click Forgot Password to reset.");
         }
 
+        String approval = SERVICER_APPROVALS.getOrDefault(cleanEmail, "APPROVED");
+        if ("SERVICER".equalsIgnoreCase(user.getRole()) && "REJECTED".equals(approval)) {
+            return Map.of("success", false, "message", "❌ Your technician verification was rejected by Admin.");
+        }
+
         return Map.of(
                 "success", true,
                 "message", "Login successful!",
@@ -144,9 +175,140 @@ public class AuthController {
                         "id", user.getId(),
                         "name", user.getName(),
                         "email", user.getEmail(),
-                        "phone", user.getPhone() == null ? "" : user.getPhone()
+                        "phone", user.getPhone() == null ? "" : user.getPhone(),
+                        "role", user.getRole() == null ? "CLIENT" : user.getRole()
                 )
         );
+    }
+
+    @GetMapping("/admin/overview")
+    public Map<String, Object> getAdminOverview() {
+        List<UserEntity> allUsers = userRepository.findAll();
+        List> usersList = new ArrayList<>();
+
+        for (UserEntity u : allUsers) {
+            String em = u.getEmail() != null ? u.getEmail().toLowerCase() : "";
+            Map<String, Object> map = new HashMap<>();
+            map.put("id", u.getId());
+            map.put("name", u.getName());
+            map.put("email", u.getEmail());
+            map.put("phone", u.getPhone() == null ? "" : u.getPhone());
+            map.put("role", u.getRole() == null ? "CLIENT" : u.getRole().toUpperCase());
+            map.put("blocked", BLOCKED_EMAILS.contains(em));
+            map.put("approvalStatus", SERVICER_APPROVALS.getOrDefault(em, "APPROVED"));
+            usersList.add(map);
+        }
+
+        return Map.of(
+                "users", usersList,
+                "issuedCompanyIds", ISSUED_COMPANY_IDS
+        );
+    }
+
+    @PostMapping("/admin/generate-company-id")
+    public Map<String, Object> generateCompanyId(@RequestBody Map<String, String> req) {
+        String customId = req.get("companyId");
+        String assignedTo = req.get("assignedTo") != null && !req.get("assignedTo").trim().isEmpty()
+                ? req.get("assignedTo").trim()
+                : "New Technician";
+
+        String finalId = (customId != null && !customId.trim().isEmpty())
+                ? customId.trim().toUpperCase()
+                : "FIX-EMP-" + (100 + new Random().nextInt(900));
+
+        ISSUED_COMPANY_IDS.put(finalId, assignedTo);
+        return Map.of(
+                "success", true,
+                "companyId", finalId,
+                "issuedCompanyIds", ISSUED_COMPANY_IDS,
+                "message", "✅ Generated Company Verification ID: " + finalId
+        );
+    }
+
+    @DeleteMapping("/admin/company-id/{code}")
+    public Map<String, Object> revokeCompanyId(@PathVariable String code) {
+        ISSUED_COMPANY_IDS.remove(code.toUpperCase());
+        return Map.of(
+                "success", true,
+                "issuedCompanyIds", ISSUED_COMPANY_IDS,
+                "message", "Revoked Company ID: " + code
+        );
+    }
+
+    @PostMapping("/admin/add-user")
+    public Map<String, Object> adminAddUser(@RequestBody Map<String, String> req) {
+        String name = req.get("name");
+        String email = req.get("email");
+        String phone = req.get("phone");
+        String password = req.get("password") != null && !req.get("password").isEmpty() ? req.get("password") : "123456";
+        String role = req.get("role") != null ? req.get("role").toUpperCase() : "CLIENT";
+
+        if (email == null || email.trim().isEmpty() || name == null || name.trim().isEmpty()) {
+            return Map.of("success", false, "message", "Name and Email are required!");
+        }
+        String cleanEmail = email.trim().toLowerCase();
+        if (userRepository.existsByEmailIgnoreCase(cleanEmail)) {
+            return Map.of("success", false, "message", "User with this email already exists!");
+        }
+
+        UserEntity u = new UserEntity();
+        u.setName(name.trim());
+        u.setEmail(cleanEmail);
+        u.setPhone(phone != null ? phone.trim() : "");
+        u.setPassword(password);
+        u.setRole(role);
+        userRepository.save(u);
+
+        return Map.of("success", true, "message", "✅ " + role + " account created by Admin!");
+    }
+
+    @PutMapping("/admin/toggle-block")
+    public Map<String, Object> toggleBlockUser(@RequestBody Map<String, String> req) {
+        String email = req.get("email");
+        if (email == null) return Map.of("success", false);
+        String cleanEmail = email.trim().toLowerCase();
+
+        if (BLOCKED_EMAILS.contains(cleanEmail)) {
+            BLOCKED_EMAILS.remove(cleanEmail);
+            return Map.of("success", true, "blocked", false, "message", "✅ Account Unblocked!");
+        } else {
+            BLOCKED_EMAILS.add(cleanEmail);
+            return Map.of("success", true, "blocked", true, "message", "🚫 Account Blocked!");
+        }
+    }
+
+    @PostMapping("/admin/warn-worker")
+    public Map<String, Object> warnWorker(@RequestBody Map<String, String> req) {
+        String workerName = req.get("workerName");
+        String reason = req.get("reason");
+        if (workerName == null || reason == null) return Map.of("success", false);
+
+        WORKER_WARNINGS.computeIfAbsent(workerName.trim().toLowerCase(), k -> new ArrayList<>()).add(reason);
+        return Map.of("success", true, "message", "⚠️ Official Warning issued to " + workerName + "!");
+    }
+
+    @GetMapping("/worker-warnings/{name}")
+    public List<String> getWorkerWarnings(@PathVariable String name) {
+        return WORKER_WARNINGS.getOrDefault(name.trim().toLowerCase(), List.of());
+    }
+
+    @PutMapping("/admin/servicer-status")
+    public Map<String, Object> updateServicerApproval(@RequestBody Map<String, String> req) {
+        String email = req.get("email");
+        String status = req.get("status");
+        if (email != null && status != null) {
+            SERVICER_APPROVALS.put(email.trim().toLowerCase(), status.toUpperCase());
+        }
+        return Map.of("success", true, "message", "Updated technician status to " + status);
+    }
+
+    @DeleteMapping("/admin/user/{id}")
+    public Map<String, Object> deleteUser(@PathVariable Long id) {
+        if (userRepository.existsById(id)) {
+            userRepository.deleteById(id);
+            return Map.of("success", true, "message", "🗑️ User deleted from database.");
+        }
+        return Map.of("success", false, "message", "User not found.");
     }
 
     @PostMapping("/send-otp")
@@ -172,7 +334,6 @@ public class AuthController {
             msg.setSubject("FixItPro Verification OTP: " + otp);
             msg.setText("Hello,\n\nYour FixItPro 4-digit verification OTP is: " + otp + "\n\nPlease enter this code on your Laptop or Mobile screen to verify your account.\n\n- FixItPro Team");
             mailSender.send(msg);
-            System.out.println("Real Gmail OTP sent to: " + cleanEmail);
             return Map.of("success", true, "message", "📧 4-digit OTP sent to " + cleanEmail + "!");
         } catch (Exception e) {
             e.printStackTrace();
